@@ -1069,9 +1069,12 @@ app.post('/admin/api/upload', requireAdmin, upload.single('imagen'), async (req,
 
 const BOT_UA = /facebookexternalhit|Twitterbot|WhatsApp|LinkedInBot|Slackbot|TelegramBot|Discordbot/i;
 
-app.get('/noticia/:slug', (req, res) => {
+app.get('/noticia/:slug', (req, res, next) => {
   if (!BOT_UA.test(req.headers['user-agent'] || '')) {
-    return res.sendFile(path.join(__dirname, 'public', 'index.html'));
+    // next() y no sendFile: así la noticia pasa por el catch-all, que le pone
+    // su <title>, description y canonical reales. Con sendFile se servía el
+    // HTML crudo del Klik —título de relleno incluido— a usuarios y a Google.
+    return next();
   }
   const n = db.prepare('SELECT * FROM noticias WHERE slug=? AND publicado=1').get(req.params.slug);
   if (!n) return res.status(404).send('No encontrado');
@@ -1589,7 +1592,200 @@ app.delete('/admin/api/kustomizations/:id', requireKapitan, (req, res) => {
   res.json({ ok: true });
 });
 
-app.use(express.static(path.join(__dirname, 'public')));
+// ══════════════════════════════════════════════
+//  SEO — robots.txt, sitemap.xml y metadatos por página
+// ══════════════════════════════════════════════
+// El catch-all SPA sirve el mismo HTML —y el mismo <title>— en toda ruta no-API,
+// así que sin esto cada página del sitio compite en Google con un título genérico
+// idéntico (síntoma: muchas impresiones, CTR cercano a cero). Estas rutas deben
+// quedar ANTES de express.static y del catch-all.
+// Si el sitio trae su propio robots.txt o sitemap.xml en public/, ese manda: la
+// ruta hace next() y express.static sirve el archivo del sitio.
+
+// Base canónica del sitio: tabla config → .env → host de la request.
+function seoBase(req) {
+  let url = '';
+  try { url = db.prepare("SELECT valor FROM config WHERE clave='proyecto_url'").get()?.valor || ''; } catch { /* sin config */ }
+  url = url || PROJECT_URL || `${req.protocol}://${req.get('host')}`;
+  return String(url).trim().replace(/\/+$/, '');
+}
+
+function seoNombreSitio() {
+  try {
+    const v = db.prepare("SELECT valor FROM config WHERE clave='proyecto_nombre'").get()?.valor;
+    if (v) return v;
+  } catch { /* sin config */ }
+  return PROJECT_NAME;
+}
+
+// Acorta en el último espacio para no cortar una palabra al medio.
+function seoRecortar(txt, max) {
+  const s = String(txt || '').replace(/\s+/g, ' ').trim();
+  if (s.length <= max) return s;
+  const corte = s.slice(0, max);
+  const esp = corte.lastIndexOf(' ');
+  return (esp > max * 0.6 ? corte.slice(0, esp) : corte).replace(/[\s,;:·—-]+$/, '') + '…';
+}
+
+// ── robots.txt
+app.get('/robots.txt', (req, res, next) => {
+  if (fs.existsSync(path.join(__dirname, 'public', 'robots.txt'))) return next();
+  res.type('text/plain').send(
+    [ 'User-agent: *',
+      'Allow: /',
+      'Disallow: /admin',
+      'Disallow: /api/',
+      'Disallow: /setup',
+      '',
+      `Sitemap: ${seoBase(req)}/sitemap.xml`,
+      '' ].join('\n')
+  );
+});
+
+// ── sitemap.xml
+// Cubre lo que este framework conoce: portada, noticias publicadas y locales
+// activos. Los hubs propios de cada Klik (p. ej. /ciudades/… o /comunas/… de
+// RadarBencina) no están en esta base de datos y hay que sumarlos en el
+// sitemap del sitio, no acá: inventarlos generaría 404 dentro del sitemap.
+app.get('/sitemap.xml', (req, res, next) => {
+  if (fs.existsSync(path.join(__dirname, 'public', 'sitemap.xml'))) return next();
+
+  const base = seoBase(req);
+  const urls = [{ loc: `${base}/`, changefreq: 'daily', priority: '1.0' }];
+  const soloFecha = f => (String(f || '').trim().split(' ')[0].split('T')[0] || '') || null;
+
+  try {
+    if (kitActivo('noticias')) {
+      for (const n of db.prepare('SELECT slug, fecha_pub, actualizado FROM noticias WHERE publicado=1').all()) {
+        if (!n.slug) continue;
+        urls.push({ loc: `${base}/noticia/${encodeURIComponent(n.slug)}`,
+                    lastmod: soloFecha(n.actualizado || n.fecha_pub),
+                    changefreq: 'weekly', priority: '0.8' });
+      }
+    }
+  } catch { /* sin noticias */ }
+
+  try {
+    if (kitLocalesActivo()) {
+      for (const l of db.prepare('SELECT slug, actualizado, creado_en FROM kit_locales WHERE activo=1').all()) {
+        if (!l.slug) continue;
+        urls.push({ loc: `${base}/local/${encodeURIComponent(l.slug)}`,
+                    lastmod: soloFecha(l.actualizado || l.creado_en),
+                    changefreq: 'weekly', priority: '0.7' });
+      }
+    }
+  } catch { /* sin locales */ }
+
+  const cuerpo = urls.map(u =>
+    '  <url>\n' +
+    `    <loc>${esc(u.loc)}</loc>\n` +
+    (u.lastmod ? `    <lastmod>${esc(u.lastmod)}</lastmod>\n` : '') +
+    `    <changefreq>${u.changefreq}</changefreq>\n` +
+    `    <priority>${u.priority}</priority>\n` +
+    '  </url>'
+  ).join('\n');
+
+  res.type('application/xml').send(
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+    cuerpo + '\n</urlset>\n'
+  );
+});
+
+// ── Metadatos reales por ruta (para el catch-all SPA)
+// Devuelve {titulo, descripcion, imagen} de la ruta, o null si no la conoce.
+// Nada de contenido distinto para buscadores: se arregla el HTML que recibe
+// todo el mundo, que es lo que corresponde y además evita cloaking.
+function seoDeRuta(ruta) {
+  let m = ruta.match(/^\/noticia\/([^/]+)\/?$/);
+  if (m) {
+    try {
+      const n = db.prepare('SELECT titulo, bajada, meta_descripcion, imagen_url FROM noticias WHERE slug=? AND publicado=1')
+                  .get(decodeURIComponent(m[1]));
+      if (n) return { titulo: n.titulo, descripcion: n.meta_descripcion || n.bajada, imagen: n.imagen_url };
+    } catch { /* ruta desconocida */ }
+  }
+
+  m = ruta.match(/^\/local\/([^/]+)\/?$/);
+  if (m) {
+    try {
+      if (kitLocalesActivo()) {
+        const l = db.prepare('SELECT titulo, descripcion, categoria, direccion, imagen_url FROM kit_locales WHERE slug=? AND activo=1')
+                    .get(decodeURIComponent(m[1]));
+        if (l) {
+          // El título lleva categoría y dirección porque son justamente los
+          // términos con que la gente busca estos locales.
+          const contexto = [l.categoria, l.direccion].filter(Boolean).join(' · ');
+          return {
+            titulo: contexto ? `${l.titulo} — ${contexto}` : l.titulo,
+            descripcion: l.descripcion || contexto,
+            imagen: l.imagen_url
+          };
+        }
+      }
+    } catch { /* ruta desconocida */ }
+  }
+
+  return null;
+}
+
+// Reescribe <title> y description en el HTML del Klik, y agrega canonical.
+// Los og:* solo se agregan si el Klik no los trae: varios los rellenan por JS
+// y duplicarlos sería peor que dejarlos como están.
+function seoInyectar(html, seo, canonical) {
+  const nombre = seoNombreSitio();
+  let titulo = seoRecortar(seo.titulo, 60);
+  if (nombre && !titulo.toLowerCase().includes(String(nombre).toLowerCase()) && titulo.length + nombre.length + 3 <= 65) {
+    titulo = `${titulo} | ${nombre}`;
+  }
+  const t = esc(titulo);
+  const d = esc(seoRecortar(seo.descripcion, 155));
+  let out = html;
+
+  out = /<title>[\s\S]*?<\/title>/i.test(out)
+    ? out.replace(/<title>[\s\S]*?<\/title>/i, `<title>${t}</title>`)
+    : out.replace('</head>', `<title>${t}</title>\n</head>`);
+
+  if (d) {
+    out = /<meta\s+name=["']description["'][^>]*>/i.test(out)
+      ? out.replace(/<meta\s+name=["']description["'][^>]*>/i, `<meta name="description" content="${d}">`)
+      : out.replace('</head>', `<meta name="description" content="${d}">\n</head>`);
+  }
+
+  const etiquetas = [`<link rel="canonical" href="${esc(canonical)}">`];
+  if (!/property=["']og:title["']/i.test(out)) {
+    etiquetas.push(
+      '<meta property="og:type" content="article">',
+      `<meta property="og:title" content="${t}">`,
+      `<meta property="og:url" content="${esc(canonical)}">`
+    );
+    if (d) etiquetas.push(`<meta property="og:description" content="${d}">`);
+    if (seo.imagen) etiquetas.push(`<meta property="og:image" content="${esc(seo.imagen)}">`);
+    etiquetas.push(`<meta name="twitter:card" content="${seo.imagen ? 'summary_large_image' : 'summary'}">`);
+  }
+
+  return out.replace('</head>', `${etiquetas.join('\n')}\n</head>`);
+}
+
+
+// Varios Kliks traen un <title> de relleno que el JS reemplaza recién al
+// hidratar ("Cargando…", "Direktorio", "Timeline"). Google indexa lo que llega
+// en el HTML, así que ese relleno queda como título del sitio en los
+// resultados. Si no hay metadatos de ruta, al menos va el nombre real.
+const SEO_TITULOS_RELLENO = /^(cargando|cargando…|cargando\.\.\.|direktorio|timeline|kore app|mi sitio|untitled)$/i;
+
+function seoArreglarTituloRelleno(html) {
+  const m = html.match(/<title>([\s\S]*?)<\/title>/i);
+  if (!m) return html;
+  if (!SEO_TITULOS_RELLENO.test(m[1].trim())) return html;
+  const nombre = seoNombreSitio();
+  if (!nombre || SEO_TITULOS_RELLENO.test(String(nombre).trim())) return html;
+  return html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${esc(nombre)}</title>`);
+}
+// index:false — sin esto express.static sirve public/index.html directo en "/" y
+// el catch-all nunca corre en la portada: se perdían el SSR del hero (LCP) y
+// el <title> real. Los demás archivos de public/ se sirven igual.
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
 
 // -- Cache del Klik HTML en memoria (se invalida si cambia el archivo) --
 const _klik = { html: null, mtime: 0, path: path.join(__dirname, 'public', 'index.html') };
@@ -1634,6 +1830,17 @@ app.get('*', (req, res) => {
       }
     }
   } catch { /* sin kustomizaciones */ }
+
+  // Título, description y canonical reales de esta ruta. En la portada
+  // seoDeRuta() devuelve null y el HTML del Klik queda tal cual.
+  try {
+    const seo = seoDeRuta(req.path);
+    if (seo?.titulo) {
+      html = seoInyectar(html, seo, `${seoBase(req)}${req.path}`);
+    } else {
+      html = seoArreglarTituloRelleno(html);
+    }
+  } catch { /* si falla, se sirve el HTML sin tocar */ }
 
   // SSR parcial del hero — solo en la portada (/)
   if (req.path === '/') {
